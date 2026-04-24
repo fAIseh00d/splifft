@@ -50,6 +50,12 @@ inference = [
 ]
 cli = ["typer>=0.16.0"]
 web = ["httpx[http2]>=0.28.1"]
+server = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "python-multipart>=0.0.9",
+    "boto3>=1.35",
+]
 sageattention = ["sageattention>=1.0.6"]
 # the following are experimental, used only in scripts
 networking = [

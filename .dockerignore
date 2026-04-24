@@ -1,0 +1,29 @@
+# keep the default build context small and never ship secrets
+.git
+.gitignore
+.github
+.venv
+.vscode
+.idea
+**/__pycache__
+**/*.pyc
+**/*.pyo
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.ipynb_checkpoints
+dist
+build
+*.egg-info
+docs
+tests
+data
+node_modules
+pnpm-lock.yaml
+package.json
+uv.lock
+# secrets
+.env
+.env.*
+# large build artifact checked into the repo
+*.whl

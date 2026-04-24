@@ -1,0 +1,62 @@
+# Docker Compose for the splifft Runpod image.
+#
+# Equivalent to:
+#   docker buildx build \
+#     --build-context hostcache=$HOME/.cache/splifft \
+#     --build-arg SPLIFFT_MODEL_IDS=<ids> \
+#     -t splifft-runpod .
+#   docker run --rm --gpus all -p 8000:8000 --env-file .env.prod \
+#     -e SPLIFFT_WARMUP_MODEL=<id> splifft-runpod
+#
+# Usage:
+#   1. Create a `.env` file next to this compose file (DO NOT confuse with
+#      `.env.prod`, which holds runtime S3 credentials and is loaded separately
+#      by `env_file` below):
+#
+#        SPLIFFT_MODEL_IDS=bs_roformer-unwa-hyperace_v2_vocals
+#        SPLIFFT_WARMUP_MODEL=bs_roformer-unwa-hyperace_v2_vocals     # optional
+#        SPLIFFT_HOSTCACHE=/home/youruser/.cache/splifft              # optional
+#
+#   2. docker compose build      # baked models from $SPLIFFT_HOSTCACHE
+#   3. docker compose up         # server on :8000
+#
+# Requires Docker Compose v2.17+ (for `build.additional_contexts`) and the
+# NVIDIA Container Toolkit on the host.
+
+services:
+  splifft:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      additional_contexts:
+        hostcache: ${SPLIFFT_HOSTCACHE:-${HOME}/.cache/splifft}
+      args:
+        SPLIFFT_MODEL_IDS: ${SPLIFFT_MODEL_IDS:?set SPLIFFT_MODEL_IDS (e.g. in .env) to a comma-separated list of model ids present in the host cache}
+        # PyPI mirror for all pip installs in the Dockerfile. Defaults to
+        # Aliyun; override via .env with PIP_INDEX_URL=https://pypi.org/simple/
+        # to use canonical PyPI, or any other PEP 503 mirror URL.
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}
+    image: splifft-runpod:latest
+    env_file:
+      - .env.prod
+    environment:
+      SPLIFFT_WARMUP_MODEL: ${SPLIFFT_WARMUP_MODEL:-}
+      # Per-worker perf tuning (see src/splifft/server.py RuntimeTuning).
+      # io_device defaults to "cpu" inside the server since keeping the raw
+      # audio tensor off the GPU is what prevents VRAM OOM on long files.
+      SPLIFFT_MODEL_DEVICE: ${SPLIFFT_MODEL_DEVICE:-}
+      SPLIFFT_IO_DEVICE: ${SPLIFFT_IO_DEVICE:-cpu}
+      # Semicolon-separated `dot.path=value` pairs, same grammar as the CLI's
+      # --override-config. Example for a 24GB 3090:
+      #   SPLIFFT_OVERRIDES=inference.batch_size=20
+      SPLIFFT_OVERRIDES: ${SPLIFFT_OVERRIDES:-}
+    ports:
+      - "8000:8000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [ gpu ]
+    restart: unless-stopped
