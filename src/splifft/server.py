@@ -10,7 +10,10 @@ Concurrency: one request at a time per worker (pair with uvicorn
 GPU policy: at most one `InferenceEngine` resident at a time. A request for a
 different `model_id` evicts the current engine before loading the new one.
 
-Outputs are uploaded to S3 (credentials from env); responses carry public URLs.
+Inputs may be sent as a multipart `audio` upload or referenced via `audio_url`
+(http(s):// or s3://bucket/key). Outputs are uploaded to S3 (credentials from
+env); each stem in the response carries both `url` (handy for dev/debug against
+a public bucket) and `s3_uri` (the canonical reference for private buckets).
 """
 
 from __future__ import annotations
@@ -24,21 +27,35 @@ import os
 import re
 import struct
 import time
+import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
 
 import boto3
+import httpx
 import numpy as np
 import torch
 from botocore.config import Config as BotoConfig
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import StreamingResponse
 from torchcodec.decoders import AudioDecoder
 from torchcodec.encoders import AudioEncoder
 
-from .inference import InferenceEngine, InferenceOutput
+from . import core
+from . import types as t
+from .config import SubtractConfig, SumConfig
+from .inference import (
+    CancelToken,
+    ChunkProcessed,
+    CompactionStats,
+    InferenceCancelled,
+    InferenceEngine,
+    InferenceOutput,
+    Stage,
+)
 
 # Uvicorn only configures its own ("uvicorn", "uvicorn.error", "uvicorn.access")
 # loggers; any other logger propagates to root, which has no handler, so its
@@ -243,6 +260,13 @@ class S3Uploader:
         )
         return f"{self.endpoint}/{self.bucket}/{key}"
 
+    def get(self, bucket: str, key: str) -> bytes:
+        obj = self.client.get_object(Bucket=bucket, Key=key)
+        return obj["Body"].read()
+
+    def s3_uri(self, key: str) -> str:
+        return f"s3://{self.bucket}/{key}"
+
 
 # ---------------------------------------------------------------------------
 # Encoders
@@ -366,6 +390,136 @@ def _parse_stems(stems: str | None) -> list[str] | None:
     return parsed or None
 
 
+def _parse_audio_url(url: str) -> tuple[str, tuple[str, str] | str]:
+    """Parse `audio_url` into ("s3", (bucket, key)) or ("http", url).
+
+    Accepted shapes:
+      * `s3://bucket/key/path.flac`           — fetched via boto3 (same endpoint, any bucket).
+      * `http://host/...` / `https://host/...` — fetched via urllib (presigned URLs, CDNs, etc.).
+    """
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    if scheme == "s3":
+        bucket = parsed.netloc
+        key = parsed.path.lstrip("/")
+        if not bucket or not key:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "bad_audio_url",
+                    "message": "audio_url must look like s3://bucket/key/path",
+                },
+            )
+        return "s3", (bucket, key)
+    if scheme in ("http", "https"):
+        return "http", url
+    raise HTTPException(
+        status_code=422,
+        detail={
+            "code": "bad_audio_url",
+            "message": "audio_url scheme must be one of http, https, s3",
+        },
+    )
+
+
+def _sse_pack(event: dict[str, Any]) -> bytes:
+    """Encode an event dict as an SSE `data:` frame.
+
+    SSE is preferred over plain NDJSON here because most CDNs / reverse
+    proxies (nginx, Cloudflare, AWS LB) recognize `text/event-stream` and
+    disable response buffering automatically — exactly what we need to keep
+    the connection warm during multi-minute inferences.
+    """
+    return f"data: {json.dumps(event, separators=(',', ':'))}\n\n".encode()
+
+
+async def _bridge_engine_stream(
+    engine: InferenceEngine,
+    mixture: Any,
+    *,
+    compact: bool,
+    extra_rules: dict[str, Any] | None,
+) -> AsyncIterator[Any]:
+    """Run `engine.stream(...)` (sync generator, GPU-bound) on a worker thread
+    and re-yield its events on the event loop. Lets us trickle progress out to
+    SSE clients while the GPU is busy.
+
+    Cooperative cancel: a `CancelToken` is created per-run and signalled in the
+    `finally` block. If the consumer goes away (client disconnect → CancelledError
+    on `await queue.get()` → `finally` fires), the producer thread sees the token
+    set at the next batch boundary and raises `InferenceCancelled`. We swallow
+    that exception so the cancel path looks like a clean shutdown to the awaiter.
+    Worst-case GPU latency on cancel is one batch (engine.stream has no kernel-
+    level interrupt; CUDA kernels can't be preempted mid-flight).
+    """
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    SENTINEL = object()
+    cancel = CancelToken()
+
+    def _producer() -> None:
+        try:
+            for event in engine.stream(
+                mixture,
+                compact=compact,
+                extra_derived_stems=extra_rules,
+                cancel=cancel,
+            ):
+                loop.call_soon_threadsafe(queue.put_nowait, event)
+        except InferenceCancelled:
+            pass  # cancel is the consumer's request; no need to surface
+        except BaseException as e:
+            loop.call_soon_threadsafe(queue.put_nowait, e)
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, SENTINEL)
+
+    fut = loop.run_in_executor(None, _producer)
+    try:
+        while True:
+            item = await queue.get()
+            if item is SENTINEL:
+                break
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+    finally:
+        # `fut.done()` distinguishes natural drain (producer already finished,
+        # cancel is a no-op) from teardown mid-run (consumer went away, signal
+        # the worker to exit at the next batch boundary). Logging only in the
+        # latter case lets you confirm from container logs whether disconnects
+        # are actually reaching the handler.
+        if not fut.done():
+            t0 = time.perf_counter()
+            cancel.cancel()
+            logger.info("cancel signalled; waiting for producer to exit at next batch")
+            await fut
+            logger.info("producer exited after cancel in %.2fs", time.perf_counter() - t0)
+        else:
+            await fut
+
+
+async def _fetch_url(url: str, *, timeout: float = 600.0) -> bytes:
+    """Download an http(s) URL into memory. Async (no threadpool needed)."""
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            r = await client.get(url, headers={"User-Agent": "splifft/1"})
+            r.raise_for_status()
+            return r.content
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "fetch_failed",
+                "message": f"audio_url returned HTTP {e.response.status_code}",
+            },
+        ) from e
+    except httpx.RequestError as e:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "fetch_failed", "message": f"audio_url unreachable: {e}"},
+        ) from e
+
+
 # ---------------------------------------------------------------------------
 # FastAPI app factory
 # ---------------------------------------------------------------------------
@@ -441,16 +595,255 @@ def create_app() -> FastAPI:
             "currently_loaded": pool.loaded_id,
         }
 
+    async def _workflow(
+        *,
+        audio_bytes: bytes,
+        source_descr: str,
+        model_id: str,
+        format: str,
+        bit_rate: int | None,
+        bit_depth: int | None,
+        requested_stems: list[str] | None,
+        key_prefix: str,
+        residual: bool,
+        compact: bool,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Run the full inference + encode + upload pipeline, yielding lifecycle
+        events. The terminal event is `{"event": "done", **result}` on success
+        or `{"event": "error", ...}` on failure. Both buffered and streaming
+        responses drain this same generator.
+        """
+        req_id = uuid.uuid4().hex[:8]
+        t_start = time.perf_counter()
+        src = _inspect_source(audio_bytes)
+        wav_bits = bit_depth or src.bit_depth or 16
+
+        logger.info(
+            "[req %s] inbound model=%s src=%s size=%.2fMB codec=%s "
+            "dur=%s sr=%s ch=%s src_bits=%s out_fmt=%s residual=%s compact=%s",
+            req_id, model_id, source_descr,
+            len(audio_bytes) / 1e6,
+            src.codec or "?",
+            f"{src.duration_s:.2f}s" if src.duration_s else "?",
+            src.sample_rate or "?",
+            src.num_channels or "?",
+            src.bit_depth or "?",
+            format, residual, compact,
+        )
+        yield {
+            "event": "received",
+            "req_id": req_id,
+            "model_id": model_id,
+            "src": source_descr,
+            "bytes": len(audio_bytes),
+            "codec": src.codec,
+            "duration_s": src.duration_s,
+            "sample_rate": src.sample_rate,
+            "channels": src.num_channels,
+            "src_bit_depth": src.bit_depth,
+            "format": format,
+            "residual": residual,
+            "compact": compact,
+        }
+
+        yield {"event": "loading_engine", "model_id": model_id}
+        t_infer = time.perf_counter()
+        compaction_stats: CompactionStats | None = None
+        outputs: dict[str, torch.Tensor]
+        sample_rate: int
+        async with pool.use(model_id) as engine:
+            yield {"event": "engine_ready", "model_id": model_id}
+            # ffmpeg's mono->stereo upmix applies -3 dB per channel; decode
+            # mono ourselves and duplicate so the engine sees the source level.
+            engine_sr = engine.config.audio_io.target_sample_rate
+            force_ch = engine.config.audio_io.force_channels
+            engine_input: Any = audio_bytes
+            if src.num_channels == 1 and force_ch == 2:
+                mono = AudioDecoder(
+                    source=audio_bytes, sample_rate=engine_sr, num_channels=1
+                ).get_all_samples().data
+                stereo = mono.repeat(2, 1)
+                engine_input = core.Audio(
+                    data=t.RawAudioTensor(stereo), sample_rate=engine_sr
+                )
+
+            extra_rules: dict[str, Any] | None = None
+            if residual:
+                model_outs = tuple(engine.output_stem_names)
+                extra_rules = {
+                    "_residual_sum": SumConfig(operation="sum", stem_names=model_outs),
+                    "residual": SubtractConfig(
+                        operation="subtract", stem_name="mixture", by_stem_name="_residual_sum"
+                    ),
+                }
+
+            result: InferenceOutput | None = None
+            async for ev in _bridge_engine_stream(
+                engine, engine_input, compact=compact, extra_rules=extra_rules
+            ):
+                if isinstance(ev, Stage.Started):
+                    yield {
+                        "event": "stage_started",
+                        "stage": ev.stage,
+                        "total_batches": ev.total_batches,
+                    }
+                elif isinstance(ev, ChunkProcessed):
+                    yield {
+                        "event": "chunk",
+                        "batch_index": ev.batch_index,
+                        "total_batches": ev.total_batches,
+                    }
+                elif isinstance(ev, CompactionStats):
+                    compaction_stats = ev
+                    yield {
+                        "event": "compaction",
+                        "kept_frames": ev.kept_frames,
+                        "total_frames": ev.total_frames,
+                    }
+                elif isinstance(ev, Stage.Completed):
+                    yield {"event": "stage_completed", "stage": ev.stage}
+                elif isinstance(ev, InferenceOutput):
+                    result = ev
+
+            if result is None:
+                yield {
+                    "event": "error",
+                    "code": "no_output",
+                    "message": "inference stream produced no output",
+                }
+                return
+            outputs = dict(result.outputs)
+            sample_rate = int(result.sample_rate)
+
+        infer_s = time.perf_counter() - t_infer
+        if compaction_stats is not None:
+            kept, total = compaction_stats.kept_frames, compaction_stats.total_frames
+            ratio = (kept / total) if total else 0.0
+            logger.info(
+                "[req %s] compaction: kept %d / %d frames (%.1f%%)",
+                req_id, kept, total, ratio * 100,
+            )
+
+        if src.duration_s and src.duration_s > 0:
+            audio_s = src.duration_s
+        else:
+            first_stem = next(iter(outputs.values()))
+            audio_s = float(first_stem.shape[-1]) / sample_rate if sample_rate else 0.0
+        rtf = infer_s / audio_s if audio_s > 0 else float("inf")
+        speedup = (1.0 / rtf) if rtf > 0 else 0.0
+        logger.info(
+            "[req %s] inference: wall=%.2fs audio=%.2fs RTF=%.3f (%.2fx realtime)",
+            req_id, infer_s, audio_s, rtf, speedup,
+        )
+        yield {
+            "event": "inference_complete",
+            "wall_s": round(infer_s, 3),
+            "audio_s": round(audio_s, 3),
+            "rtf": round(rtf, 4) if rtf != float("inf") else None,
+        }
+
+        if residual:
+            outputs.pop("_residual_sum", None)
+
+        available = list(outputs.keys())
+        requested = requested_stems if requested_stems is not None else available
+        missing = [s for s in requested if s not in outputs]
+        if missing:
+            yield {
+                "event": "error",
+                "code": "unknown_stem",
+                "message": f"requested stems not produced by model: {missing}",
+                "available": available,
+            }
+            return
+
+        def _encode_and_upload(name: str, tensor: torch.Tensor) -> tuple[str, str, str, int]:
+            if src.num_channels == 1 and tensor.shape[0] > 1:
+                tensor = tensor.mean(dim=0, keepdim=True)
+            if format == "wav":
+                body = _encode_wav_pcm(tensor, sample_rate, wav_bits)
+            else:
+                body = _encode_via_torchcodec(tensor, sample_rate, format, bit_rate)
+            key = f"{key_prefix}/{name}.{format}"
+            url = uploader.put(key, body, _CONTENT_TYPES[format])
+            return name, url, uploader.s3_uri(key), len(body)
+
+        yield {"event": "encoding", "stems": list(requested)}
+        t_encode = time.perf_counter()
+        results: dict[str, dict[str, Any]] = {}
+        # `as_completed` lets us trickle "stem_uploaded" events out as each
+        # stem finishes (encode+S3 PUT are independent across stems).
+        tasks = [
+            asyncio.create_task(run_in_threadpool(_encode_and_upload, n, outputs[n]))
+            for n in requested
+        ]
+        for fut in asyncio.as_completed(tasks):
+            stem_name, url, s3_uri, size = await fut
+            results[stem_name] = {"url": url, "s3_uri": s3_uri, "bytes": size}
+            yield {
+                "event": "stem_uploaded",
+                "name": stem_name,
+                "url": url,
+                "s3_uri": s3_uri,
+                "bytes": size,
+            }
+        encode_s = time.perf_counter() - t_encode
+        total_s = time.perf_counter() - t_start
+        total_bytes = sum(r["bytes"] for r in results.values())
+        logger.info(
+            "[req %s] done: encode+upload=%.2fs total=%.2fs stems=%d out=%.2fMB",
+            req_id, encode_s, total_s, len(results), total_bytes / 1e6,
+        )
+
+        payload: dict[str, Any] = {
+            "job_id": key_prefix,
+            "model_id": model_id,
+            "format": format,
+            "sample_rate": sample_rate,
+            "stems": results,
+            "timings_s": {
+                "inference": round(infer_s, 3),
+                "encode_upload": round(encode_s, 3),
+                "total": round(total_s, 3),
+                "rtf": round(rtf, 4) if rtf != float("inf") else None,
+            },
+        }
+        if format == "wav":
+            payload["bit_depth"] = wav_bits
+        elif format == "flac":
+            payload["bit_depth"] = 24
+        if compaction_stats is not None:
+            payload["compaction"] = {
+                "kept_frames": compaction_stats.kept_frames,
+                "total_frames": compaction_stats.total_frames,
+            }
+        yield {"event": "done", **payload}
+
     @app.post("/v1/infer")
     async def infer(
-        audio: UploadFile = File(...),
+        audio: UploadFile | None = File(None),
+        audio_url: str | None = Form(None),
         model_id: str = Form(...),
         format: str = Form("wav"),
         bit_rate: int | None = Form(None),
         bit_depth: int | None = Form(None),
         stems: str | None = Form(None),
         path: str | None = Form(None),
-    ) -> dict[str, Any]:
+        residual: bool = Form(False),
+        compact: bool = Form(False),
+        stream: bool = Form(False),
+    ) -> Any:
+        # Early-fail validation: anything that can be checked without doing
+        # real work raises a normal 422 before we commit to a response shape.
+        if (audio is None) == (audio_url is None):
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "bad_input",
+                    "message": "provide exactly one of `audio` (multipart upload) or "
+                               "`audio_url` (http(s)://... or s3://bucket/key)",
+                },
+            )
         if model_id not in manifest.models:
             raise HTTPException(
                 status_code=422,
@@ -479,117 +872,66 @@ def create_app() -> FastAPI:
         key_prefix = _validate_path(path) if path else uuid.uuid4().hex
         requested_stems = _parse_stems(stems)
 
-        audio_bytes = await audio.read()
+        # Resolve input bytes here (not in the workflow) so URL/S3 fetch
+        # failures and empty-input both surface as clean 422s instead of
+        # mid-stream error events.
+        if audio is not None:
+            audio_bytes = await audio.read()
+            source_descr = audio.filename or "(upload)"
+        else:
+            assert audio_url is not None  # narrowed by the XOR check
+            kind, target = _parse_audio_url(audio_url)
+            if kind == "s3":
+                bucket, key = target  # type: ignore[misc]
+                audio_bytes = await run_in_threadpool(uploader.get, bucket, key)
+            else:
+                audio_bytes = await _fetch_url(target)  # type: ignore[arg-type]
+            source_descr = audio_url
         if not audio_bytes:
             raise HTTPException(
                 status_code=422,
-                detail={"code": "empty_audio", "message": "uploaded audio is empty"},
+                detail={"code": "empty_audio", "message": "input audio is empty"},
             )
 
-        req_id = uuid.uuid4().hex[:8]
-        t_start = time.perf_counter()
-
-        src = _inspect_source(audio_bytes)
-        wav_bits = bit_depth or src.bit_depth or 16
-
-        logger.info(
-            "[req %s] inbound model=%s file=%s size=%.2fMB codec=%s "
-            "dur=%s sr=%s ch=%s src_bits=%s out_fmt=%s",
-            req_id, model_id, audio.filename or "(unnamed)",
-            len(audio_bytes) / 1e6,
-            src.codec or "?",
-            f"{src.duration_s:.2f}s" if src.duration_s else "?",
-            src.sample_rate or "?",
-            src.num_channels or "?",
-            src.bit_depth or "?",
-            format,
+        gen = _workflow(
+            audio_bytes=audio_bytes,
+            source_descr=source_descr,
+            model_id=model_id,
+            format=format,
+            bit_rate=bit_rate,
+            bit_depth=bit_depth,
+            requested_stems=requested_stems,
+            key_prefix=key_prefix,
+            residual=residual,
+            compact=compact,
         )
 
-        t_infer = time.perf_counter()
-        async with pool.use(model_id) as engine:
-            def _run_inference() -> tuple[dict[str, torch.Tensor], int]:
-                result: InferenceOutput | None = None
-                for event in engine.stream(audio_bytes):
-                    if isinstance(event, InferenceOutput):
-                        result = event
-                if result is None:
-                    raise RuntimeError("inference stream produced no output")
-                return dict(result.outputs), int(result.sample_rate)
+        if stream:
+            async def _sse() -> AsyncIterator[bytes]:
+                async for ev in gen:
+                    yield _sse_pack(ev)
+            return StreamingResponse(
+                _sse(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
 
-            outputs, sample_rate = await run_in_threadpool(_run_inference)
-        infer_s = time.perf_counter() - t_infer
-
-        # audio duration: trust source header if present, else derive from
-        # the first stem's sample count. Output sr == input sr for our models.
-        if src.duration_s and src.duration_s > 0:
-            audio_s = src.duration_s
-        else:
-            first_stem = next(iter(outputs.values()))
-            audio_s = float(first_stem.shape[-1]) / sample_rate if sample_rate else 0.0
-        rtf = infer_s / audio_s if audio_s > 0 else float("inf")
-        speedup = (1.0 / rtf) if rtf > 0 else 0.0
-        logger.info(
-            "[req %s] inference: wall=%.2fs audio=%.2fs RTF=%.3f (%.2fx realtime)",
-            req_id, infer_s, audio_s, rtf, speedup,
-        )
-
-        available = list(outputs.keys())
-        if requested_stems is None:
-            requested_stems = available
-        missing = [s for s in requested_stems if s not in outputs]
-        if missing:
+        final: dict[str, Any] | None = None
+        async for ev in gen:
+            kind = ev.get("event")
+            if kind == "error":
+                raise HTTPException(
+                    status_code=422,
+                    detail={k: v for k, v in ev.items() if k != "event"},
+                )
+            if kind == "done":
+                final = {k: v for k, v in ev.items() if k != "event"}
+        if final is None:
             raise HTTPException(
-                status_code=422,
-                detail={
-                    "code": "unknown_stem",
-                    "message": f"requested stems not produced by model: {missing}",
-                    "details": {"available": available},
-                },
+                status_code=500,
+                detail={"code": "no_result", "message": "workflow ended without a result"},
             )
-
-        def _encode_and_upload(name: str, tensor: torch.Tensor) -> tuple[str, str, int]:
-            if format == "wav":
-                body = _encode_wav_pcm(tensor, sample_rate, wav_bits)
-            else:
-                body = _encode_via_torchcodec(tensor, sample_rate, format, bit_rate)
-            key = f"{key_prefix}/{name}.{format}"
-            url = uploader.put(key, body, _CONTENT_TYPES[format])
-            return name, url, len(body)
-
-        t_encode = time.perf_counter()
-        results: dict[str, dict[str, Any]] = {}
-        for name in requested_stems:
-            stem_name, url, size = await run_in_threadpool(
-                _encode_and_upload, name, outputs[name]
-            )
-            results[stem_name] = {"url": url, "bytes": size}
-        encode_s = time.perf_counter() - t_encode
-        total_s = time.perf_counter() - t_start
-        total_bytes = sum(r["bytes"] for r in results.values())
-        logger.info(
-            "[req %s] done: encode+upload=%.2fs total=%.2fs stems=%d out=%.2fMB",
-            req_id, encode_s, total_s, len(results), total_bytes / 1e6,
-        )
-
-        response: dict[str, Any] = {
-            "job_id": key_prefix,
-            "model_id": model_id,
-            "format": format,
-            "sample_rate": sample_rate,
-            "stems": results,
-            "timings_s": {
-                "inference": round(infer_s, 3),
-                "encode_upload": round(encode_s, 3),
-                "total": round(total_s, 3),
-                "rtf": round(rtf, 4) if rtf != float("inf") else None,
-            },
-        }
-        if format == "wav":
-            response["bit_depth"] = wav_bits
-        elif format == "flac":
-            # torchcodec default; we don't expose control in v1
-            response["bit_depth"] = 24
-        return response
+        return final
 
     return app
 

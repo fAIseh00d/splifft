@@ -140,6 +140,13 @@ def run(
             ),
         ),
     ] = None,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact",
+            help="Enable silence compaction pre-pass before model inference.",
+        ),
+    ] = False,
 ) -> None:
     """Run inference on an audio file to get its constituent stems or logits."""
     import numpy as np
@@ -155,7 +162,7 @@ def run(
     from torchcodec.encoders import AudioEncoder
 
     from .config import ConfigOverrideError
-    from .inference import ChunkProcessed, InferenceEngine, InferenceOutput, Stage
+    from .inference import CompactionStats, ChunkProcessed, InferenceEngine, InferenceOutput, Stage
 
     if model_id is not None:
         if config_path is not None or checkpoint_path is not None:
@@ -219,7 +226,7 @@ def run(
             task_id = progress.add_task(
                 "starting inference...", total=None, details=progress_details
             )
-            for event in engine.stream(mixture_path):
+            for event in engine.stream(mixture_path, compact=compact):
                 if isinstance(event, ChunkProcessed):
                     progress.update(
                         task_id,
@@ -230,6 +237,15 @@ def run(
                 elif isinstance(event, InferenceOutput):
                     output_results = event.outputs
                     sample_rate = event.sample_rate
+                elif isinstance(event, CompactionStats):
+                    pct = (100.0 * event.kept_frames /
+                           event.total_frames) if event.total_frames else 0.0
+                    logger.info(
+                        "compaction kept %d/%d frames (%.1f%%)",
+                        event.kept_frames,
+                        event.total_frames,
+                        pct,
+                    )
                 elif isinstance(event, Stage.Started):
                     stage_description = f"{event.stage.replace('_', ' ')}..."
                     if event.total_batches is not None:

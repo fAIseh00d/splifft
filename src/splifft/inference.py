@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Generator, Literal, TypeAlias, cast
 
@@ -13,11 +14,12 @@ from torch import nn
 
 from . import PATH_REGISTRY_DEFAULT, core
 from . import types as t
+from .utils.compaction import compact_waveform_frames, scatter_compacted_frames
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from .config import Config, ConfigOverrides, IntoConfig, StemName
+    from .config import Config, ConfigOverrides, DerivedStemsConfig, IntoConfig, StemName
     from .models import ModelParamsLike
 
 
@@ -82,6 +84,12 @@ class ChunkProcessed:
 
 
 @dataclass(frozen=True)
+class CompactionStats:
+    kept_frames: int
+    total_frames: int
+
+
+@dataclass(frozen=True)
 class Stage:
     stage: str
     total_batches: int | None = field(kw_only=True, default=None)
@@ -118,7 +126,37 @@ class InferenceOutput:
     sample_rate: t.SampleRate
 
 
-InferenceEvent: TypeAlias = Stage.Started | ChunkProcessed | Stage.Completed | InferenceOutput
+InferenceEvent: TypeAlias = (
+    Stage.Started | ChunkProcessed | CompactionStats | Stage.Completed | InferenceOutput
+)
+
+
+class InferenceCancelled(RuntimeError):
+    """Raised inside `InferenceEngine.stream` when its `CancelToken` has been signalled.
+
+    This is a *cooperative* cancellation: the engine only checks the token at
+    batch boundaries (CUDA kernels can't be interrupted mid-flight), so worst-
+    case latency to free the GPU is one batch.
+    """
+
+
+@dataclass(frozen=True)
+class CancelToken:
+    """Thread-safe flag for cooperative cancellation of `InferenceEngine.stream`.
+
+    Created on the consumer (event-loop) side, passed through to the engine,
+    checked on the producer (worker-thread) side between batches. Use one
+    token per inference run — they are not resettable.
+    """
+
+    _event: threading.Event = field(default_factory=threading.Event)
+
+    def cancel(self) -> None:
+        self._event.set()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._event.is_set()
 
 
 @dataclass(frozen=True)
@@ -252,6 +290,11 @@ class InferenceEngine:
             else self.config.inference.requested_stems
         )
 
+    @property
+    def output_stem_names(self) -> tuple[t.ModelOutputStemName, ...]:
+        """Names of the model output stems this engine will produce per call."""
+        return self._requested_output_stem_names()
+
     def _requested_output_stem_indices(self) -> tuple[int, ...]:
         requested = self._requested_output_stem_names()
         runtime_output_stem_names = self.model_params_concrete.output_stem_names
@@ -329,8 +372,14 @@ class InferenceEngine:
     def run(
         self,
         mixture: t.StrPath | t.BytesPath | t.RawAudioTensor | core.Audio[t.RawAudioTensor],
+        *,
+        compact: bool = False,
+        extra_derived_stems: DerivedStemsConfig | None = None,
+        cancel: CancelToken | None = None,
     ) -> InferenceOutput:
-        for event in self.stream(mixture):
+        for event in self.stream(
+            mixture, compact=compact, extra_derived_stems=extra_derived_stems, cancel=cancel
+        ):
             if isinstance(event, InferenceOutput):
                 return event
         raise RuntimeError("inference stream finished without outputs")
@@ -338,6 +387,10 @@ class InferenceEngine:
     def stream(
         self,
         mixture: t.StrPath | t.BytesPath | t.RawAudioTensor | core.Audio[t.RawAudioTensor],
+        *,
+        compact: bool = False,
+        extra_derived_stems: DerivedStemsConfig | None = None,
+        cancel: CancelToken | None = None,
     ) -> Generator[InferenceEvent, None, None]:
         archetype = self.config.validate_inference_contract(self.model_params_concrete)
 
@@ -365,18 +418,50 @@ class InferenceEngine:
                 mixture_data,
                 requested_stems=requested_stems,
                 output_indices=requested_stem_indices,
+                cancel=cancel,
             )
             yield InferenceOutput(outputs=sequence_outputs, sample_rate=audio_tensor.sample_rate)
             return
 
         requested_stems = self._requested_output_stem_names()
         requested_stem_indices = self._requested_output_stem_indices()
+        original_num_samples = int(mixture_data.shape[-1])
+        compact_frame_map = None
+        compact_n_orig_frames = None
+        compact_frame_samples = None
+        if compact:
+            with Stage("compact") as s:
+                yield s.started
+                compacted, compact_frame_map, compact_n_orig_frames, compact_frame_samples = (
+                    compact_waveform_frames(
+                        mixture_data,
+                        sample_rate=audio_tensor.sample_rate,
+                    )
+                )
+                kept_frames = int((compact_frame_map >= 0).sum())
+                yield CompactionStats(
+                    kept_frames=kept_frames,
+                    total_frames=cast(int, compact_n_orig_frames),
+                )
+                mixture_data = cast(t.RawAudioTensor | t.NormalizedAudioTensor, compacted)
+                yield s.completed
         separated_data = yield from self._stream_waveform_pipeline(
             mixture_data,
             archetype,
             output_indices=requested_stem_indices,
             num_stems=len(requested_stems),
+            cancel=cancel,
         )
+        if compact_frame_map is not None:
+            separated_data = t.RawSeparatedTensor(
+                scatter_compacted_frames(
+                    separated_data,
+                    frame_map=compact_frame_map,
+                    n_orig_frames=cast(int, compact_n_orig_frames),
+                    frame_samples=cast(int, compact_frame_samples),
+                    target_num_samples=original_num_samples,
+                )
+            )
 
         denormalized_stems: dict[t.ModelOutputStemName, t.RawAudioTensor] = {}
         with Stage("collect_outputs") as s:
@@ -392,13 +477,17 @@ class InferenceEngine:
             yield s.completed
 
         output_stems: dict[StemName, t.RawAudioTensor] = denormalized_stems
-        if derived_stems_cfg := self.config.derived_stems:
+        merged_rules = {
+            **(self.config.derived_stems or {}),
+            **(extra_derived_stems or {}),
+        }
+        if merged_rules:
             with Stage("derive_stems") as s:
                 yield s.started
                 output_stems = core.derive_stems(
                     denormalized_stems,
                     raw_mixture_data,
-                    derived_stems_cfg,
+                    merged_rules,
                 )
                 yield s.completed
 
@@ -411,6 +500,7 @@ class InferenceEngine:
         *,
         output_indices: tuple[int, ...],
         num_stems: int,
+        cancel: CancelToken | None = None,
     ) -> Generator[InferenceEvent, None, t.RawSeparatedTensor]:
         if (chunk_cfg := self.config.waveform_chunking) is None:
             raise ValueError("missing `waveform_chunking`")
@@ -468,6 +558,10 @@ class InferenceEngine:
         ):
             batch_idx = 0
             for chunk_batch in chunk_generator:
+                if cancel is not None and cancel.cancelled:
+                    raise InferenceCancelled(
+                        f"cancelled before batch {batch_idx + 1}/{total_batches}"
+                    )
                 separated_batch: torch.Tensor = model_w2w(chunk_batch)
                 if (
                     selection_index_tensor is None
@@ -512,6 +606,7 @@ class InferenceEngine:
         *,
         requested_stems: tuple[t.ModelOutputStemName, ...],
         output_indices: tuple[int, ...],
+        cancel: CancelToken | None = None,
     ) -> Generator[InferenceEvent, None, dict[str, torch.Tensor]]:
         if (chunk_cfg := self.config.sequence_chunking) is None:
             raise ValueError("missing `sequence_chunking`")
@@ -557,6 +652,10 @@ class InferenceEngine:
         ):
             batch_idx = 0
             for i in range(0, len(sequence_chunks), self.config.inference.batch_size):
+                if cancel is not None and cancel.cancelled:
+                    raise InferenceCancelled(
+                        f"cancelled before batch {batch_idx + 1}/{total_batches}"
+                    )
                 batch_chunks = sequence_chunks[i : i + self.config.inference.batch_size]
                 batch_tensors = [torch.as_tensor(chunk) for chunk in batch_chunks]
                 sequence_batch = torch.stack(batch_tensors, dim=0)
