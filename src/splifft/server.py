@@ -1,19 +1,8 @@
-"""FastAPI server for Runpod Load-Balanced serverless endpoints.
+"""FastAPI app for Runpod Load-Balanced Serverless (or any HTTP+GPU runtime).
 
-Serves models baked into the image at build time. Never reads the full registry
-and never fetches from the network at runtime: `/v1/infer` either finds the
-requested model in the baked manifest or fails closed with 422.
-
-Concurrency: one request at a time per worker (pair with uvicorn
-`--limit-concurrency 1`). Runpod LB handles fan-out across workers.
-
-GPU policy: at most one `InferenceEngine` resident at a time. A request for a
-different `model_id` evicts the current engine before loading the new one.
-
-Inputs may be sent as a multipart `audio` upload or referenced via `audio_url`
-(http(s):// or s3://bucket/key). Outputs are uploaded to S3 (credentials from
-env); each stem in the response carries both `url` (handy for dev/debug against
-a public bucket) and `s3_uri` (the canonical reference for private buckets).
+Models are baked into the image at build time; the runtime never fetches
+weights from the network. See the [Server guide](../server.md) for the full
+request/response contract, SSE event table, and configuration env vars.
 """
 
 from __future__ import annotations
@@ -38,7 +27,7 @@ import httpx
 import numpy as np
 import torch
 from botocore.config import Config as BotoConfig
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from torchcodec.decoders import AudioDecoder
@@ -577,14 +566,13 @@ def create_app() -> FastAPI:
     )
 
     @app.get("/ping")
-    async def ping() -> dict[str, str]:
-        return {"status": "ok"}
-
-    @app.get("/ready")
-    async def ready() -> dict[str, bool]:
+    async def ping() -> Any:
+        # Runpod LB contract: 200 = healthy (route traffic); 204 = initializing
+        # (cold start, hold off); anything else = unhealthy (evict from pool).
+        # The 204→200 transition is what Runpod measures as cold-start latency.
         if not state["ready"]:
-            raise HTTPException(status_code=503, detail="not ready")
-        return {"ready": True}
+            return Response(status_code=204)
+        return {"status": "ok"}
 
     @app.get("/v1/models")
     async def list_models() -> dict[str, Any]:

@@ -7,6 +7,7 @@ nav:
   - Home: "index.md"
   - Models: "models.md"
   - Library Tutorial: "tutorial.md"
+  - Server: "server.md"
   - Concepts & Definitions: "concepts.md"
   - API Reference:
     - All: "api/index.md"
@@ -15,6 +16,7 @@ nav:
     - Core: "api/core.md"
     - IO: "api/io.md"
     - Inference: "api/inference.md"
+    - Server: "api/server.md"
     - Training: "api/training.md"
     - Types: "api/types.md"
 theme:

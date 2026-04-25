@@ -259,6 +259,41 @@ uv add "splifft[config,inference,cli,web]"
 
 This will install `splifft` in your venv.
 
+### Server
+
+A FastAPI app for [Runpod Load-Balanced Serverless](https://docs.runpod.io/serverless/load-balanced/overview)
+(or any HTTP+GPU runtime) is included under `splifft.server`. Models are baked
+into a Docker image at build time; the runtime image is fully offline. Outputs
+are uploaded to S3 (public or private bucket) and the response carries both
+plain HTTP URLs and canonical `s3://...` URIs.
+
+Quick start:
+
+```sh
+echo 'SPLIFFT_MODEL_IDS=bs_roformer-unwa-hyperace_v2_vocals' > .env
+cat > .env.prod <<EOF
+S3_ENDPOINT=https://s3.example.com
+S3_BUCKET=my-bucket
+S3_PUBKEY=...
+S3_SECKEY=...
+EOF
+docker compose build && docker compose up
+```
+
+Smoke test (multipart upload, buffered JSON):
+
+```sh
+./tests/test_api.sh path/to/song.flac
+```
+
+`/v1/infer` supports both buffered JSON and a Server-Sent Events stream
+(`stream=true`) that trickles per-batch progress, residual derivation, sparse-
+audio compaction, and S3-URL or HTTP-URL inputs alongside multipart uploads.
+Cooperative GPU cancel releases the engine within one batch when the client
+disconnects. See the [Server guide](https://undef13.github.io/splifft/server/)
+for the full request/response contract, SSE event table, and configuration
+env vars.
+
 ### Development
 
 If you'd like to make local changes, it is recommended to enable all optional and developer group dependencies:
