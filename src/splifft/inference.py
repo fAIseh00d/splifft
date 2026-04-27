@@ -28,6 +28,7 @@ SUPPORTED_MODELS: dict[str, tuple[str, str]] = {
     "beat_this": ("splifft.models.beat_this", "BeatThis"),
     "pesto": ("splifft.models.pesto", "Pesto"),
     "basic_pitch": ("splifft.models.basic_pitch", "BasicPitch"),
+    "bandit_v2": ("splifft.models.bandit_v2", "Bandit"),
 }
 
 

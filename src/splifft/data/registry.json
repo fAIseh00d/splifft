@@ -3833,5 +3833,33 @@
                 "url": "https://disk.yandex.ru/d/MxZ4k-kZ2Q5QqA/SDR%207.68/model_mel_band_roformer_ep_11_sdr_7.6853.ckpt"
             }
         ]
+    },
+    "bandit_v2-kwatcharasupat-dnr_multi": {
+        "authors": ["kwatcharasupat"],
+        "purpose": "separation",
+        "architecture": "bandit_v2",
+        "config_id": "bandit_v2-kwatcharasupat-dnr_multi",
+        "created_at": "2024-07-09T00:00:00.000Z",
+        "output": ["speech", "music", "sfx"],
+        "description": [
+            {
+                "content": [
+                    "Bandit v2 DnR-multi checkpoint. Separates audio into speech, music, and sound effects (sfx) at 48 kHz. Trained on the Divide and Remaster (DnR) dataset."
+                ],
+                "author": "kwatcharasupat"
+            }
+        ],
+        "resources": [
+            {
+                "kind": "config_msst",
+                "url": "https://huggingface.co/jarredou/banditv2_state_dicts_only/resolve/main/config_dnr_bandit_v2_mus64.yaml"
+            },
+            {
+                "kind": "model_ckpt",
+                "url": "https://huggingface.co/jarredou/banditv2_state_dicts_only/resolve/main/checkpoint-multi_state_dict.ckpt",
+                "digest": "sha256:f06fa94dd820a7090d683c367483f4eccf190b4936a2278f72947df28489f2f6"
+            }
+        ],
+        "model_size": 149100976
     }
 }

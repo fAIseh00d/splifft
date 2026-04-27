@@ -1,0 +1,35 @@
+{
+    "identifier": "bandit_v2-kwatcharasupat-dnr_multi",
+    "model_type": "bandit_v2",
+    "model": {
+        "chunk_size": 384000,
+        "output_stem_names": ["speech", "music", "sfx"],
+        "fs": 48000,
+        "n_fft": 2048,
+        "win_length": 2048,
+        "hop_length": 512,
+        "window_fn": "hann_window",
+        "normalized": true,
+        "center": true,
+        "pad_mode": "reflect",
+        "n_bands": 64,
+        "n_sqm_modules": 8,
+        "emb_dim": 128,
+        "rnn_dim": 256,
+        "bidirectional": true,
+        "rnn_type": "GRU",
+        "mlp_dim": 512,
+        "hidden_activation": "Tanh",
+        "complex_mask": true,
+        "use_freq_weights": true
+    },
+    "audio_io": {
+        "target_sample_rate": 48000
+    },
+    "inference": {
+        "batch_size": 2
+    },
+    "waveform_chunking": {
+        "overlap_ratio": 0.875
+    }
+}
